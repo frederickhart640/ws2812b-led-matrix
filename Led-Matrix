@@ -1,1 +1,136 @@
+// 8x8 WS2812B matrix: Arduino + FastLED, control by Serial or JDY-33 Bluetooth
+// Commands: 1 solid, 2 rainbow, 3 snake, 4 text, 0 off, c colour, + / - brightness
+#include <FastLED.h>
+#include <SoftwareSerial.h>
 
+const uint8_t LED_PIN = 6;      // matrix DIN
+const uint8_t BUZZER_PIN = 8;
+const uint8_t BT_RX = 2;        // to JDY-33 TXD
+const uint8_t BT_TX = 3;        // to JDY-33 RXD (use a voltage divider)
+const bool SERPENTINE = false;  // set true if every second row looks reversed
+
+CRGB leds[64];
+SoftwareSerial bt(BT_RX, BT_TX);
+
+char mode = '4';
+uint8_t hue = 0;
+uint8_t brightness = 40;
+unsigned long lastFrame = 0;
+
+// 5x7 letters, one byte per column, bit 0 = top
+const char LETTERS[] = "FREDICK";
+const uint8_t FONT[][5] = {
+  {0x7F, 0x09, 0x09, 0x09, 0x01},  // F
+  {0x7F, 0x09, 0x19, 0x29, 0x46},  // R
+  {0x7F, 0x49, 0x49, 0x49, 0x41},  // E
+  {0x7F, 0x41, 0x41, 0x22, 0x1C},  // D
+  {0x00, 0x41, 0x7F, 0x41, 0x00},  // I
+  {0x3E, 0x41, 0x41, 0x41, 0x22},  // C
+  {0x7F, 0x08, 0x14, 0x22, 0x41}   // K
+};
+const char MESSAGE[] = "FREDRICK";
+int scrollPos = 0;
+
+// Snake follows a loop that visits every pixel, so it never crashes
+uint8_t head = 2, len = 3, food = 20;
+
+void setPixel(uint8_t x, uint8_t y, CRGB colour) {
+  if (SERPENTINE && (y & 1)) x = 7 - x;
+  leds[y * 8 + x] = colour;
+}
+
+CRGB loopColour(uint8_t i, CRGB colour) {
+  uint8_t x, y;
+  if (i < 8) {
+    x = i;
+    y = 0;
+  } else if (i < 57) {
+    uint8_t k = i - 8;
+    y = 1 + k / 7;
+    x = (y & 1) ? 7 - k % 7 : 1 + k % 7;
+  } else {
+    x = 0;
+    y = 7 - (i - 57);
+  }
+  setPixel(x, y, colour);
+  return colour;
+}
+
+bool onSnake(uint8_t i) {
+  return (head + 64 - i) % 64 < len;
+}
+
+void snakeFrame() {
+  head = (head + 1) % 64;
+  if (head == food) {
+    len++;
+    tone(BUZZER_PIN, 1500, 40);
+    if (len > 40) len = 3;
+    do { food = random(64); } while (onSnake(food));
+  }
+  FastLED.clear();
+  for (uint8_t n = 0; n < len; n++) {
+    loopColour((head + 64 - n) % 64, n == 0 ? CRGB::White : CRGB::Green);
+  }
+  loopColour(food, CRGB::Red);
+}
+
+void textFrame() {
+  FastLED.clear();
+  int total = strlen(MESSAGE) * 6;  // 5 columns + 1 gap per letter
+  for (uint8_t x = 0; x < 8; x++) {
+    int col = scrollPos + x - 8;    // starts off-screen
+    if (col < 0 || col >= total || col % 6 == 5) continue;
+    int letter = strchr(LETTERS, MESSAGE[col / 6]) - LETTERS;
+    uint8_t bits = FONT[letter][col % 6];
+    for (uint8_t y = 0; y < 7; y++) {
+      if (bits & (1 << y)) setPixel(x, y, CHSV(hue, 255, 255));
+    }
+  }
+  scrollPos = (scrollPos + 1) % (total + 8);
+}
+
+void handleCommand(char c) {
+  if (c >= '0' && c <= '4') {
+    mode = c;
+    scrollPos = 0;
+  } else if (c == 'c') {
+    hue += 32;
+  } else if (c == '+') {
+    brightness = min(brightness + 10, 100);
+  } else if (c == '-') {
+    brightness = max(brightness - 10, 10);
+  } else {
+    return;  // ignore newlines and unknown characters
+  }
+  FastLED.setBrightness(brightness);
+  tone(BUZZER_PIN, 1000, 50);
+}
+
+void setup() {
+  Serial.begin(9600);
+  bt.begin(9600);
+  pinMode(BUZZER_PIN, OUTPUT);
+  randomSeed(analogRead(A0));
+  FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, 64);
+  FastLED.setMaxPowerInVoltsAndMilliamps(5, 400);
+  FastLED.setBrightness(brightness);
+  tone(BUZZER_PIN, 800, 150);
+}
+
+void loop() {
+  while (Serial.available()) handleCommand(Serial.read());
+  while (bt.available()) handleCommand(bt.read());
+
+  unsigned long wait = (mode == '3') ? 150 : (mode == '4') ? 100 : 40;
+  if (millis() - lastFrame < wait) return;
+  lastFrame = millis();
+
+  if (mode == '1') fill_solid(leds, 64, CHSV(hue, 255, 255));
+  else if (mode == '2') fill_rainbow(leds, 64, hue++, 4);
+  else if (mode == '3') snakeFrame();
+  else if (mode == '4') textFrame();
+  else FastLED.clear();
+
+  FastLED.show();
+}
